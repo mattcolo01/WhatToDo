@@ -4,90 +4,103 @@ import android.app.Activity
 import android.content.Context
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import com.colombo.whattodo.BuildConfig
+import com.google.android.gms.ads.AdError
+import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
+import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
+import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
-import com.google.android.gms.ads.MobileAds
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 
 class AdManager(private val context: Context) {
     private var interstitialAd: InterstitialAd? = null
-    private val interstitialAdUnitId = "ca-app-pub-5545966595390113/6923248953"
-    private val bannerAdUnitId = "ca-app-pub-5545966595390113/7784612902"
+    private var isLoadingInterstitial = false
+    private val interstitialAdUnitId = if (BuildConfig.DEBUG) {
+        "ca-app-pub-3940256099942544/1033173712"
+    } else {
+        "ca-app-pub-5545966595390113/6923248953"
+    }
+    private val bannerAdUnitId = if (BuildConfig.DEBUG) {
+        "ca-app-pub-3940256099942544/6300978111"
+    } else {
+        "ca-app-pub-5545966595390113/7784612902"
+    }
 
     init {
-        MobileAds.initialize(context)
-        loadInterstitialAd()
+        MobileAds.initialize(context) {
+            // The SDK's initialization callback is not guaranteed to be on the main thread.
+            android.os.Handler(android.os.Looper.getMainLooper()).post { loadInterstitialAd() }
+        }
     }
 
     private fun loadInterstitialAd() {
-        val adRequest = AdRequest.Builder().build()
-        
+        if (isLoadingInterstitial || interstitialAd != null) return
+        isLoadingInterstitial = true
         InterstitialAd.load(
             context,
             interstitialAdUnitId,
-            adRequest,
+            AdRequest.Builder().build(),
             object : InterstitialAdLoadCallback() {
                 override fun onAdLoaded(ad: InterstitialAd) {
+                    isLoadingInterstitial = false
                     interstitialAd = ad
                 }
 
                 override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                    interstitialAd = null
+                    isLoadingInterstitial = false
                 }
             }
         )
     }
 
+    // Both callers are on the main thread. An ad is optional and is never reused.
     fun showInterstitialAd(activity: Activity, onAdDismissed: () -> Unit) {
-        CoroutineScope(Dispatchers.Main).launch {
-            interstitialAd?.let { ad ->
-                ad.fullScreenContentCallback = object : com.google.android.gms.ads.FullScreenContentCallback() {
-                    override fun onAdDismissedFullScreenContent() {
-                        interstitialAd = null
-                        loadInterstitialAd()
-                        onAdDismissed()
-                    }
-
-                    override fun onAdFailedToShowFullScreenContent(adError: com.google.android.gms.ads.AdError) {
-                        interstitialAd = null
-                        loadInterstitialAd()
-                        onAdDismissed()
-                    }
+        val ad = interstitialAd
+        if (ad == null || activity.isFinishing || activity.isDestroyed) {
+            val mayRetry = !activity.isFinishing && !activity.isDestroyed
+            continueAfterInterstitial(onFinished = onAdDismissed)
+            if (mayRetry) loadInterstitialAd()
+            return
+        }
+        interstitialAd = null
+        continueAfterInterstitial(
+            show = { finish ->
+                ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+                    override fun onAdDismissedFullScreenContent() = finish()
+                    override fun onAdFailedToShowFullScreenContent(adError: AdError) = finish()
                 }
                 ad.show(activity)
-            } ?: run {
-                loadInterstitialAd()
+            },
+            onFinished = {
                 onAdDismissed()
+                loadInterstitialAd()
             }
-        }
+        )
     }
 
     @Composable
-    fun BannerAd(
-        onAdLoaded: () -> Unit = {},
-    ) {
+    fun BannerAd(onAdLoaded: () -> Unit = {}) {
+        val notifyLoaded = rememberUpdatedState(onAdLoaded)
         AndroidView(
             factory = { context ->
                 AdView(context).apply {
                     setAdSize(AdSize.BANNER)
                     adUnitId = bannerAdUnitId
-                    loadAd(AdRequest.Builder().build())
-                    adListener = object : com.google.android.gms.ads.AdListener() {
-                        override fun onAdLoaded() {
-                            onAdLoaded()
-                            super.onAdLoaded()
-                        }
+                    adListener = object : AdListener() {
+                        override fun onAdLoaded() = notifyLoaded.value()
                     }
+                    loadAd(AdRequest.Builder().build())
                 }
             },
-            modifier = androidx.compose.ui.Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth(),
+            onRelease = { it.destroy() }
         )
     }
-} 
+}
